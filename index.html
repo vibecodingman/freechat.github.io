@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inomesto</title>
-<link rel="stylesheet" href="styles.css?v=20261128-post-menu-1">
+<link rel="stylesheet" href="styles.css?v=20261121-theme-1">
 <script src="vendor/supabase.js"></script>
 </head>
 <body>
@@ -142,6 +142,18 @@
             <option value="nobody">Никто</option>
           </select>
         </label>
+        <label class="field">
+          <span>Кто видит время вашего последнего посещения</span>
+          <select id="setLastSeen">
+            <option value="everyone">Все пользователи</option>
+            <option value="first_contact">Только те, кому я написал первым</option>
+            <option value="selected">Выбранные пользователи</option>
+            <option value="nobody">Никто</option>
+          </select>
+        </label>
+        <div id="presenceSelectedUsers" hidden>
+          <span class="sub">Выберите собеседников, которым разрешено видеть ваш статус.</span>
+        </div>
         <button class="btn primary" id="saveProfile">Сохранить</button>
       <div class="card">
         <h3>Безопасность аккаунта</h3>
@@ -262,6 +274,10 @@
 <div id="toast" class="toast"></div>
 <script src="config.js"></script>
 <script src="push-plugin.js"></script>
-  <script src="app.js?v=20261128-post-menu-1"></script>
+<script src="media-plugin.js"></script>
+<script src="gallery-plugin.js"></script>
+<script src="speech-plugin.js"></script>
+  <script src="native-auth-bridge.bundle.js"></script>
+  <script src="app.js?v=20261121-theme-1"></script>
 </body>
 </html>

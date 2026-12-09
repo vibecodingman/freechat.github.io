@@ -95,6 +95,9 @@ textarea{resize:vertical;min-height:64px}
 .bubble{max-width:78%;background:#f1f3f7;border-radius:15px;padding:10px 13px;font-size:14px;align-self:flex-start}
 .bubble.mine{background:var(--accent);color:#fff;align-self:flex-end}
 .bubble small{display:block;opacity:.7;font-size:11px;margin-top:4px}
+.message-read-check{display:inline-block;margin-left:3px;font-weight:700;letter-spacing:-2px;opacity:.75}
+.message-read-check.is-read{opacity:1;color:#b9f1ff}
+
 .chat-input{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
 .chat-input input#msgInput{flex:1;min-width:0}
 .chat-attach{flex:0 0 auto;padding:9px 12px}
@@ -429,6 +432,8 @@ textarea{resize:vertical;min-height:64px}
 .chat-head-profile{display:flex;align-items:center;gap:9px;min-width:0;border:0;background:transparent;padding:0;color:inherit;font:inherit;font-weight:700;cursor:pointer;text-align:left}
 .chat-head-profile .av{flex:0 0 30px;width:30px;height:30px}
 .chat-head-profile .sub{font-weight:400}
+.chat-presence{font-size:12px;font-weight:400;color:var(--muted);margin-left:2px}
+.chat-presence.online{color:#20a66a}
 .chat-head-title{font-weight:700}
 .chat-back-mobile{display:none;border:0;background:#f1f3f7;border-radius:10px;width:36px;height:36px;flex:0 0 36px;font-size:26px;line-height:1;cursor:pointer;color:var(--ink)}
 @media(max-width:760px){
@@ -1878,3 +1883,123 @@ select,
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+
+/* Кастомный аудиоплеер сообщений */
+.chat-audio-player {
+  width: min(300px, 100%);
+  min-width: 210px;
+  gap: 9px;
+}
+
+.chat-audio-name {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chat-audio-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.chat-audio-play {
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 17px;
+  cursor: pointer;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chat-audio-play:active {
+  transform: scale(.94);
+}
+
+.chat-audio-track {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-audio-progress {
+  display: block;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.chat-audio-times {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  opacity: .75;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-audio-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.chat-audio-player.is-loading .chat-audio-play {
+  opacity: .65;
+}
+
+.bubble.mine .chat-audio-play {
+  background: rgba(255,255,255,.24);
+  color: inherit;
+}
+
+.bubble.mine .chat-audio-progress {
+  accent-color: #fff;
+}
+
+
+
+/* Расшифровка голосовых сообщений */
+.chat-audio-transcribe {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  margin-top: 2px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chat-audio-transcribe:disabled {
+  opacity: .6;
+  cursor: wait;
+}
+
+.chat-audio-transcript {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface, rgba(127,127,127,.10));
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+

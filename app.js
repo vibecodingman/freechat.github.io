@@ -73,6 +73,8 @@ var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, {
 
 var ME = null, STAGED = [], FEED = [], FAVORITE_POST_IDS = new Set(), FAVORITE_POSTS = [], FAVORITES_VIEW = false, SIGNED = {}, SIGNED_EXPIRES = {}, AVATAR_URLS = {}, AVATAR_URL_EXPIRES = {}, SPACES = [], SPACE_SEARCH_RESULTS = [], SPACE_MY_ROLES = {}, SPACE_PENDING = {}, SPACE_SEARCH_TIMER = null, CONVS = [];
 var CHAT_STAGED = [], CHAT_SENDING = false;
+var PRESENCE_TIMER = null, PRESENCE_UI_TIMER = null;
+var PRESENCE_EVENTS_BOUND = false;
 var CHAT_LAST_MESSAGE_AT = {};
 var CHAT_LOAD_INFLIGHT = {};
 var CONV_LOAD_SEQ = 0;
@@ -361,6 +363,174 @@ async function markRead(scopeType, scopeId) {
     scope_id: scopeId, last_seen_at: new Date().toISOString() }, { onConflict: 'user_id,scope_type,scope_id' });
   if (r.error) console.warn(r.error.message);
 }
+
+async function markConversationRead(conversationId) {
+  if (!ME || !conversationId || !CURRENT_CONV ||
+      CURRENT_CONV.id !== conversationId || CURRENT_CONV.is_support) return;
+  if (document.visibilityState !== 'visible' ||
+      !$('#pane-chats').classList.contains('active')) return;
+
+  var r = await sb.from('conversation_reads').upsert({
+    conversation_id: conversationId,
+    user_id: ME.id,
+    last_read_at: new Date().toISOString()
+  }, { onConflict: 'conversation_id,user_id' });
+
+  if (r.error) console.warn('Read receipt:', r.error.message);
+}
+
+async function refreshConversationReadStatus(conversationId) {
+  if (!ME || !CURRENT_CONV || CURRENT_CONV.id !== conversationId ||
+      CURRENT_CONV.is_support) return;
+
+  var members = await sb.from('conversation_members')
+    .select('user_id')
+    .eq('conversation_id', conversationId);
+
+  if (members.error) return;
+
+  var peer = (members.data || []).find(function(x) {
+    return x.user_id !== ME.id;
+  });
+  if (!peer) return;
+
+  var r = await sb.from('conversation_reads')
+    .select('last_read_at')
+    .eq('conversation_id', conversationId)
+    .eq('user_id', peer.user_id)
+    .maybeSingle();
+
+  if (r.error) return;
+
+  var readAt = r.data ? Date.parse(r.data.last_read_at) : 0;
+  var box = $('#messages');
+
+  box.querySelectorAll('.bubble.mine[data-message-created-at]')
+    .forEach(function(el) {
+      var sentAt = Date.parse(el.getAttribute('data-message-created-at'));
+      var check = el.querySelector('[data-read-check]');
+      if (!check) return;
+
+      var isRead = !!readAt && sentAt <= readAt;
+      check.textContent = isRead ? '✓✓' : '✓';
+      check.classList.toggle('is-read', isRead);
+    });
+}
+
+
+async function heartbeatPresence() {
+  if (!ME || document.visibilityState !== 'visible') return;
+  var userId = ME.id;
+  var r = await sb.from('user_presence').upsert({
+    user_id: userId,
+    last_seen_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+  if (r.error) console.warn('Presence heartbeat:', r.error.message);
+}
+
+function stopPresence() {
+  if (PRESENCE_TIMER) clearInterval(PRESENCE_TIMER);
+  if (PRESENCE_UI_TIMER) clearInterval(PRESENCE_UI_TIMER);
+  PRESENCE_TIMER = null;
+  PRESENCE_UI_TIMER = null;
+}
+
+function startPresence() {
+  stopPresence();
+  if (!ME) return;
+  heartbeatPresence();
+  PRESENCE_TIMER = setInterval(heartbeatPresence, 25000);
+  PRESENCE_UI_TIMER = setInterval(refreshCurrentPresence, 30000);
+
+  if (!PRESENCE_EVENTS_BOUND) {
+    document.addEventListener('visibilitychange', function() {
+      if (document.visibilityState === 'visible') {
+        heartbeatPresence();
+        refreshCurrentPresence();
+      }
+    });
+    window.addEventListener('focus', function() {
+      heartbeatPresence();
+      refreshCurrentPresence();
+    });
+    PRESENCE_EVENTS_BOUND = true;
+  }
+}
+
+async function refreshCurrentPresence() {
+  var c = CURRENT_CONV;
+  var el = $('#chatPresence');
+  if (!el) return;
+
+  if (!ME || !c || c.is_support) {
+    el.textContent = '';
+    el.classList.remove('online');
+    return;
+  }
+
+  var conversationId = c.id;
+  var r = await sb.rpc('get_chat_presence', {
+    p_conversation_id: conversationId
+  });
+  if (r.error) {
+    console.warn('Chat presence:', r.error.message);
+    return;
+  }
+  if (!CURRENT_CONV || CURRENT_CONV.id !== conversationId) return;
+
+  var row = Array.isArray(r.data) ? r.data[0] : r.data;
+  if (!row) {
+    el.textContent = '';
+    el.classList.remove('online');
+    return;
+  }
+
+  if (row.is_online) {
+    el.textContent = 'В сети';
+    el.classList.add('online');
+  } else {
+    el.classList.remove('online');
+    el.textContent = row.last_seen_at
+      ? 'был(а) ' + dateF(row.last_seen_at)
+      : 'Время посещения скрыто';
+  }
+}
+
+async function loadPresenceAllowUI() {
+  var wrap = $('#presenceSelectedUsers');
+  if (!wrap || !ME) return;
+  wrap.hidden = $('#setLastSeen').value !== 'selected';
+
+  if (!CONVS.length) await loadConversations();
+
+  var allowed = await sb.from('presence_visibility_allow')
+    .select('viewer_user_id')
+    .eq('owner_user_id', ME.id);
+
+  if (allowed.error) {
+    console.warn('Presence allow list:', allowed.error.message);
+    wrap.innerHTML = '<span class="sub">Не удалось загрузить список.</span>';
+    return;
+  }
+
+  var selected = new Set((allowed.data || []).map(function(x) {
+    return x.viewer_user_id;
+  }));
+
+  var contacts = CONVS.filter(function(c) {
+    return !c.is_support && !c.staffView && c.target;
+  });
+
+  wrap.innerHTML = contacts.length ? contacts.map(function(c) {
+    return '<label class="field check">' +
+      '<input type="checkbox" data-presence-allow value="' +
+      esc(c.target) + '"' +
+      (selected.has(c.target) ? ' checked' : '') + '> ' +
+      esc(c.title) + ' <span class="sub">' + esc(c.sub) + '</span>' +
+      '</label>';
+  }).join('') : '<span class="sub">Сначала начните личный диалог.</span>';
+}
+
 async function markSpaceRead(spaceId) {
   await Promise.all([markRead('space_posts', spaceId), markRead('space_comments', spaceId)]);
 }
@@ -630,7 +800,7 @@ async function signIn(provider) {
       var result = await sb.auth.signInWithOAuth({
         provider: provider,
         options: {
-          redirectTo: NATIVE_WEB_CALLBACK_URL,
+          redirectTo: NATIVE_REDIRECT_URL,
           skipBrowserRedirect: true
         }
       });
@@ -796,8 +966,10 @@ async function afterLogin(user) {
     if (ins.error) { fail('Профиль не создался: ' + ins.error.message); showScreen('auth'); return; }
     ME = ins.data;
   }
-  if (!ME.username || !ME.password_login_enabled) {
+  if (!ME.username || (!isNativeApp() && !ME.password_login_enabled)) {
     showScreen('onboarding');
+    $('#obPassword').closest('.field').hidden = isNativeApp();
+    $('#obPasswordAgain').closest('.field').hidden = isNativeApp();
     $('#obName').value = ME.display_name || '';
     $('#obUser').value = ME.username || '';
     $('#obUser').readOnly = !!ME.username;
@@ -806,10 +978,14 @@ async function afterLogin(user) {
     $('#obPasswordAgain').value = '';
     var hint = (user.user_metadata && (user.user_metadata.user_name || user.user_metadata.preferred_username)) || '';
     if (!ME.username) $('#obUser').value = String(hint).toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 24);
-    $('#onboardingTitle').textContent = ME.username ? 'Создайте пароль Inomesto' : 'Завершите регистрацию';
-    $('#onboardingDescription').textContent = ME.username
-      ? 'Ваш профиль сохранён. Придумайте пароль, чтобы входить в приложение по username.'
-      : 'После входа через Google или GitHub придумайте username и пароль для Inomesto.';
+    $('#onboardingTitle').textContent = isNativeApp()
+      ? 'Завершите регистрацию'
+      : (ME.username ? 'Создайте пароль Inomesto' : 'Завершите регистрацию');
+    $('#onboardingDescription').textContent = isNativeApp()
+      ? 'Укажите имя и username. Пароль Inomesto можно создать позже в настройках.'
+      : (ME.username
+        ? 'Ваш профиль сохранён. Придумайте пароль, чтобы входить в приложение по username.'
+        : 'После входа через Google или GitHub придумайте username и пароль для Inomesto.');
     return;
   }
   await loadNotificationPrefs();
@@ -817,6 +993,7 @@ async function afterLogin(user) {
   await initNativePush();
   showScreen('app');
   startNotificationPolling();
+    startPresence();
   syncStaffUI();
   renderIdentity();
   var inviteAccepted = await checkInvite();
@@ -842,18 +1019,23 @@ $('#saveOnboarding').onclick = async function () {
   try {
     var name = $('#obName').value.trim();
     var uname = $('#obUser').value.trim().toLowerCase().replace(/[^a-z0-9_.]/g, '');
+    var nativeMode = isNativeApp();
     var password = $('#obPassword').value || '';
     var passwordAgain = $('#obPasswordAgain').value || '';
     if (!name) return toast('Введите имя');
     if (uname.length < 3) return toast('Username: минимум 3 символа латиницей');
-    if (password.length < 8) return toast('Пароль должен содержать минимум 8 символов');
-    if (password !== passwordAgain) return toast('Пароли не совпадают');
-    var updated = await sb.auth.updateUser({ password: password });
-    if (updated.error) return fail('Не удалось сохранить пароль: ' + updated.error.message);
-    var r = await sb.from('profiles').update({
-      display_name: name, username: uname, bio: $('#obBio').value.trim(),
-      password_login_enabled: true
-    }).eq('id', ME.id).select().maybeSingle();
+    if (!nativeMode) {
+      if (password.length < 8) return toast('Пароль должен содержать минимум 8 символов');
+      if (password !== passwordAgain) return toast('Пароли не совпадают');
+      var updated = await sb.auth.updateUser({ password: password });
+      if (updated.error) return fail('Не удалось сохранить пароль: ' + updated.error.message);
+    }
+    var profileChanges = {
+      display_name: name, username: uname, bio: $('#obBio').value.trim()
+    };
+    if (!nativeMode) profileChanges.password_login_enabled = true;
+    var r = await sb.from('profiles').update(profileChanges)
+      .eq('id', ME.id).select().maybeSingle();
     if (r.error) return toast(r.error.message.indexOf('duplicate') >= 0 ? 'Этот username уже занят' : r.error.message);
     ME = r.data;
     await loadNotificationPrefs();
@@ -861,6 +1043,7 @@ $('#saveOnboarding').onclick = async function () {
   await initNativePush();
     showScreen('app');
     startNotificationPolling();
+    startPresence();
     syncStaffUI();
     renderIdentity();
     var inviteAccepted = await checkInvite();
@@ -1798,7 +1981,9 @@ function renderChatHead() {
     ? '<button type="button" class="chat-head-profile" data-profile="' + esc(p.username) + '">' +
         avatarMarkup(p, 'sm') + '<span>' + esc(c.title) + '</span><span class="sub">@' + esc(p.username) + '</span></button>'
     : '<div class="chat-head-title">' + esc(c.title) + '</div>';
-  $('#chatHead').innerHTML = '<button type="button" class="chat-back-mobile" data-chat-back aria-label="Назад к списку чатов">‹</button>' + profile;
+  $('#chatHead').innerHTML = '<button type="button" class="chat-back-mobile" data-chat-back aria-label="Назад к списку чатов">‹</button>' + profile +
+    (!c.is_support ? '<span class="chat-presence" id="chatPresence"></span>' : '');
+  refreshCurrentPresence();
 }
 
 async function openConv(id) {
@@ -1819,6 +2004,7 @@ async function openConv(id) {
   if (!CURRENT_CONV || CURRENT_CONV.id !== id) return;
 
   await markRead('conversation', id);
+  await markConversationRead(id);
   CONV_UNREAD[id] = 0;
   renderConvList();
 
@@ -1927,13 +2113,16 @@ async function renderMessageRows(messageRows, conversationId, cachedOnly, append
     }).join('');
 
     return '<div class="bubble' + (mine ? ' mine' : '') +
-      '" data-message-bubble data-message-id="' + esc(m.id) + '">' +
+      '" data-message-bubble data-message-id="' + esc(m.id) +
+      '" data-message-created-at="' + esc(m.created_at) + '">' +
       '<div class="chat-reaction-tools"><div class="chat-reaction-quick">' +
       quickHtml + '<button class="chat-picker-more" data-react-more>＋</button></div>' +
       '<div class="chat-reaction-expanded" hidden>' + allHtml + '</div></div>' +
       (body ? '<div class="message-body">' + body + '</div>' : '') +
       files + '<small>' + (mine ? 'Вы' : esc(label)) + ' · ' +
-      dateF(m.created_at) + '</small>' +
+      dateF(m.created_at) +
+      (mine && !CURRENT_CONV.is_support ? ' <span class="message-read-check" data-read-check>✓</span>' : '') +
+      '</small>' +
       (reactionHtml ? '<div class="chat-reactions">' + reactionHtml + '</div>' : '') +
       '</div>';
   }).join('');
@@ -1944,6 +2133,8 @@ async function renderMessageRows(messageRows, conversationId, cachedOnly, append
   } else {
     box.innerHTML = renderedHtml || '<div class="empty">Сообщений пока нет</div>';
   }
+
+  setupChatAudioPlayers(box);
 
   if (!cachedOnly && previousMessageIds.size) {
     box.querySelectorAll('[data-message-id]').forEach(function(el) {
@@ -2005,6 +2196,7 @@ async function loadMessages(forceFull) {
 
       if (CURRENT_CONV && CURRENT_CONV.id === conversationId) {
         await markRead('conversation', conversationId);
+        await markConversationRead(conversationId);
         CONV_UNREAD[conversationId] = 0;
         renderConvList();
       }
@@ -2059,6 +2251,7 @@ async function loadMessages(forceFull) {
 
         if (CURRENT_CONV && CURRENT_CONV.id === conversationId) {
           await markRead('conversation', conversationId);
+        await markConversationRead(conversationId);
           CONV_UNREAD[conversationId] = 0;
           renderConvList();
         }
@@ -2074,6 +2267,9 @@ async function loadMessages(forceFull) {
       }
     }
   } finally {
+    if (CURRENT_CONV && CURRENT_CONV.id === conversationId) {
+      await refreshConversationReadStatus(conversationId);
+    }
     delete CHAT_LOAD_INFLIGHT[conversationId];
   }
 }
@@ -2192,6 +2388,62 @@ async function signMessagePaths(messages) {
   if (r.error) throw new Error('Не удалось обновить ссылки на вложения сообщений: ' + r.error.message);
   (r.data || []).forEach(function (x) { if (x && x.signedUrl && x.path) { SIGNED[x.path] = x.signedUrl; SIGNED_EXPIRES[x.path] = Date.now() + 3300000; } });
 }
+
+function setupChatAudioPlayers(container) {
+  if (!container) return;
+
+  function formatAudioTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '--:--';
+    seconds = Math.floor(seconds);
+    var minutes = Math.floor(seconds / 60);
+    var rest = seconds % 60;
+    return minutes + ':' + String(rest).padStart(2, '0');
+  }
+
+  container.querySelectorAll('.chat-audio-player').forEach(function (player) {
+    var audio = player.querySelector('.chat-audio-source');
+    var button = player.querySelector('[data-audio-play]');
+    var progress = player.querySelector('.chat-audio-progress');
+    var current = player.querySelector('[data-audio-current]');
+    var duration = player.querySelector('[data-audio-duration]');
+
+    if (!audio || !button || !progress || audio.dataset.playerReady) return;
+    audio.dataset.playerReady = '1';
+
+    function updatePlayer() {
+      var total = Number.isFinite(audio.duration) ? audio.duration : 0;
+      var now = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+
+      current.textContent = formatAudioTime(now);
+      duration.textContent = total ? formatAudioTime(total) : '--:--';
+      progress.value = total ? String(Math.round(now / total * 1000)) : '0';
+
+      button.textContent = audio.paused ? '▶' : 'Ⅱ';
+      button.setAttribute('aria-label', audio.paused ? 'Воспроизвести' : 'Пауза');
+
+      player.classList.toggle('is-playing', !audio.paused);
+      player.classList.toggle('is-loading', audio.readyState < 3 && !audio.paused);
+    }
+
+    ['loadedmetadata', 'durationchange', 'timeupdate', 'play',
+      'pause', 'ended', 'waiting', 'canplay', 'error'].forEach(function (eventName) {
+      audio.addEventListener(eventName, updatePlayer);
+    });
+
+    progress.addEventListener('input', function () {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = audio.duration * Number(progress.value) / 1000;
+      }
+    });
+
+    updatePlayer();
+
+    if (audio.readyState === 0) {
+      try { audio.load(); } catch (_) {}
+    }
+  });
+}
+
 function chatAttachmentHtml(a) {
   var url = a && a.path ? SIGNED[a.path] : '';
   var name = esc(a && a.name || 'Вложение');
@@ -2201,7 +2453,20 @@ function chatAttachmentHtml(a) {
     return '<a class="chat-image-link" href="' + src + '" target="_blank" rel="noopener"><img class="chat-image" src="' + src + '" alt="' + name + '" loading="lazy"></a>';
   }
   if (mime.indexOf('audio/') === 0) {
-    return '<div class="chat-file"><div>🎵 ' + name + '</div><audio class="chat-audio" controls preload="none" src="' + src + '"></audio></div>';
+    var isVoiceMessage = /^Голосовое сообщение\.(webm|ogg)$/i.test(String(a.name || ''));
+    return '<div class="chat-file chat-audio-player">' +
+      '<div class="chat-audio-name">🎵 ' + name + '</div>' +
+      '<div class="chat-audio-controls">' +
+      '<button type="button" class="chat-audio-play" data-audio-play aria-label="Воспроизвести">▶</button>' +
+      '<div class="chat-audio-track">' +
+      '<input class="chat-audio-progress" type="range" min="0" max="1000" value="0" aria-label="Перемотка аудио">' +
+      '<div class="chat-audio-times"><span data-audio-current>0:00</span><span data-audio-duration>--:--</span></div>' +
+      '</div></div>' +
+      '<audio class="chat-audio-source" preload="metadata" src="' + src + '"></audio>' +
+      (isVoiceMessage ?
+        '<button type="button" class="chat-audio-transcribe" data-speech-transcribe data-speech-key="' + esc(a.path) + '">Показать текст</button>' +
+        '<div class="chat-audio-transcript" data-speech-result hidden></div>' : '') +
+      '</div>';
   }
   if (mime.indexOf('video/') === 0) {
     return '<video class="chat-video" controls preload="metadata" src="' + src + '"></video>';
@@ -2236,7 +2501,187 @@ async function sendMessage() {
 $('#sendMsg').onclick = sendMessage;
 $('#msgInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') sendMessage(); });
 
+
+async function transcribeVoiceMessage(button) {
+  var player = button.closest('.chat-audio-player');
+  var audio = player && player.querySelector('.chat-audio-source');
+  var panel = player && player.querySelector('[data-speech-result]');
+  var key = button.getAttribute('data-speech-key');
+
+  if (!audio || !panel || !key) return;
+
+  var storageKey = 'inomesto-voice-transcript:' + key;
+
+  if (!panel.hidden) {
+    panel.hidden = true;
+    button.textContent = 'Показать текст';
+    return;
+  }
+
+  var cached = null;
+  try { cached = localStorage.getItem(storageKey); } catch (_) {}
+
+  if (cached !== null) {
+    panel.textContent = cached || 'Речь не распознана.';
+    panel.hidden = false;
+    button.textContent = 'Скрыть текст';
+    return;
+  }
+
+  if (!window.InomestoSpeech ||
+      typeof window.InomestoSpeech.transcribe !== 'function') {
+    toast('Модуль распознавания не подключён. Перезапустите приложение.');
+    return;
+  }
+
+  if (!localStorage.getItem('inomesto-speech-notice-v1')) {
+    alert(
+      'Подготовка распознавания речи\n\n' +
+      'Inomesto загружает модуль распознавания русского языка. ' +
+      'Это может занять некоторое время. После загрузки голосовые ' +
+      'сообщения можно будет расшифровывать без подключения к интернету. ' +
+      'Аудио обрабатывается на устройстве.'
+    );
+    localStorage.setItem('inomesto-speech-notice-v1', '1');
+  }
+
+  button.disabled = true;
+  button.textContent = 'Подготовка…';
+
+  try {
+    toast('Подготовка аудио и распознавание речи…');
+
+    var response = await fetch(audio.currentSrc || audio.src);
+    if (!response.ok) throw new Error('Не удалось загрузить аудиозапись');
+
+    var audioData = await response.arrayBuffer();
+    var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+
+    if (!AudioContextClass) {
+      throw new Error('Обработка аудио не поддерживается на этом устройстве');
+    }
+
+    var context = new AudioContextClass();
+    var decoded;
+
+    try {
+      decoded = await context.decodeAudioData(audioData);
+    } finally {
+      await context.close();
+    }
+
+    var sourceRate = decoded.sampleRate;
+    var targetRate = 16000;
+    var outputLength = Math.ceil(decoded.duration * targetRate);
+
+    if (!outputLength || outputLength > targetRate * 180) {
+      throw new Error('Длительность записи должна быть не более 3 минут');
+    }
+
+    var channels = [];
+    for (var ch = 0; ch < decoded.numberOfChannels; ch++) {
+      channels.push(decoded.getChannelData(ch));
+    }
+
+    var pcmBytes = new Uint8Array(outputLength * 2);
+    var view = new DataView(pcmBytes.buffer);
+
+    for (var i = 0; i < outputLength; i++) {
+      var position = i * sourceRate / targetRate;
+      var index = Math.floor(position);
+      var fraction = position - index;
+      var sample = 0;
+
+      for (var channel = 0; channel < channels.length; channel++) {
+        var data = channels[channel];
+        var first = data[Math.min(index, data.length - 1)] || 0;
+        var second = data[Math.min(index + 1, data.length - 1)] || 0;
+        sample += first + (second - first) * fraction;
+      }
+
+      sample /= channels.length;
+      sample = Math.max(-1, Math.min(1, sample));
+
+      view.setInt16(
+        i * 2,
+        sample < 0 ? sample * 32768 : sample * 32767,
+        true
+      );
+    }
+
+    var binary = '';
+    var chunkSize = 32768;
+
+    for (var offset = 0; offset < pcmBytes.length; offset += chunkSize) {
+      var chunk = pcmBytes.subarray(
+        offset,
+        Math.min(offset + chunkSize, pcmBytes.length)
+      );
+      binary += String.fromCharCode.apply(null, chunk);
+    }
+
+    var result = await window.InomestoSpeech.transcribe({
+      pcmBase64: btoa(binary)
+    });
+
+    var transcript = String(result && result.text || '').trim();
+
+    panel.textContent = transcript || 'Речь не распознана.';
+    panel.hidden = false;
+    button.textContent = 'Скрыть текст';
+
+    try { localStorage.setItem(storageKey, transcript); } catch (_) {}
+
+  } catch (error) {
+    console.error('Inomesto speech transcription:', error);
+    toast('Не удалось расшифровать: ' + (error.message || error));
+    button.textContent = 'Повторить расшифровку';
+  } finally {
+    button.disabled = false;
+  }
+}
+
 $('#messages').addEventListener('click', async function (e) {
+  var speechButton = e.target.closest('[data-speech-transcribe]');
+  if (speechButton) {
+    e.preventDefault();
+    e.stopPropagation();
+    await transcribeVoiceMessage(speechButton);
+    return;
+  }
+
+
+  var audioButton = e.target.closest('[data-audio-play]');
+  if (audioButton) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    var player = audioButton.closest('.chat-audio-player');
+    var audio = player && player.querySelector('.chat-audio-source');
+
+    if (!audio) return;
+
+    if (audio.paused) {
+      $$('#messages .chat-audio-source').forEach(function (other) {
+        if (other !== audio) other.pause();
+      });
+
+      try {
+        await audio.play();
+      } catch (err) {
+        toast('Не удалось воспроизвести аудио. Попробуйте ещё раз.');
+      }
+    } else {
+      audio.pause();
+    }
+    return;
+  }
+
+  if (e.target.closest('.chat-audio-player')) {
+    e.stopPropagation();
+    return;
+  }
+
   var messageLink = e.target.closest('a.message-link');
 
   if (messageLink) {
@@ -2454,6 +2899,8 @@ function renderMe() {
   $('#setUser').value = ME.username || '';
   $('#setBio').value = ME.bio || '';
   $('#setDm').value = ME.dm_policy || 'everyone';
+  $('#setLastSeen').value = ME.last_seen_visibility || 'everyone';
+  loadPresenceAllowUI();
 
   var st = ['Предупреждений: <b>' + (ME.warns || 0) + '</b>'];
   if (ME.muted_forever) st.push('<span class="badge gray">вечный мут</span>');
@@ -2476,13 +2923,43 @@ $('#saveProfile').onclick = async function () {
     if (uname.length < 3) return toast('Логин: минимум 3 символа');
     var r = await sb.from('profiles').update({
       display_name: $('#setName').value.trim() || ME.display_name,
-      username: uname, bio: $('#setBio').value.trim(), dm_policy: $('#setDm').value
+      username: uname, bio: $('#setBio').value.trim(),
+      dm_policy: $('#setDm').value,
+      last_seen_visibility: $('#setLastSeen').value
     }).eq('id', ME.id).select().maybeSingle();
     if (r.error) return toast(r.error.message.indexOf('duplicate') >= 0 ? 'Этот логин уже занят' : r.error.message);
     ME = r.data;
+
+    var selectedPresenceUsers = $$('[data-presence-allow]:checked')
+      .map(function(el) { return el.value; });
+
+    var clearedPresence = await sb.from('presence_visibility_allow')
+      .delete().eq('owner_user_id', ME.id);
+
+    if (clearedPresence.error) {
+      return fail('Профиль сохранён, но список приватности не обновлён: ' +
+        clearedPresence.error.message);
+    }
+
+    if (selectedPresenceUsers.length) {
+      var insertedPresence = await sb.from('presence_visibility_allow')
+        .insert(selectedPresenceUsers.map(function(viewerId) {
+          return { owner_user_id: ME.id, viewer_user_id: viewerId };
+        }));
+
+      if (insertedPresence.error) {
+        return fail('Профиль сохранён, но список разрешений не обновлён: ' +
+          insertedPresence.error.message);
+      }
+    }
+
     renderMe(); renderIdentity(); renderConvList();
     toast('Сохранено');
   } catch (e) { fail(e.message || e); }
+};
+
+$('#setLastSeen').onchange = function() {
+  $('#presenceSelectedUsers').hidden = this.value !== 'selected';
 };
 
 $('#saveNotificationPrefs').onclick = saveNotificationPrefs;
@@ -3486,6 +3963,32 @@ function finishInomestoSplash() {
     var item = currentItem();
     if (!item) return;
 
+    if (isNativeApp()) {
+      try {
+        if (!window.InomestoGallery ||
+            typeof window.InomestoGallery.savePhoto !== 'function') {
+          throw new Error('Плагин сохранения фото не подключён');
+        }
+
+        var fileName = (item.alt || 'inomesto-photo')
+          .replace(/\\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9_-]/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '') || 'inomesto-photo';
+
+        await window.InomestoGallery.savePhoto({
+          url: item.src,
+          fileName: fileName
+        });
+
+        alert('Фото сохранено в Pictures/Inomesto');
+      } catch (e) {
+        console.error('Inomesto: ошибка сохранения фото', e);
+        alert('Не удалось сохранить фото: ' + (e.message || e));
+      }
+      return;
+    }
+
     try {
       var response = await fetch(item.src);
       if (!response.ok) throw new Error('Не удалось получить файл');
@@ -3502,7 +4005,6 @@ function finishInomestoSplash() {
       window.open(item.src, '_blank', 'noopener');
     }
   }
-
   async function shareImage() {
     var item = currentItem();
     if (!item) return;
